@@ -1,0 +1,77 @@
+name: Crunch
+# Run by hand: pack GLM flashes for a date range, split into jobs of span_days days per satellite side.
+on:
+  workflow_dispatch:
+    inputs:
+      from: { description: "First UTC day (YYYY-MM-DD)", required: true, default: "2020-07-01" }
+      to: { description: "Last UTC day", required: true, default: "2020-07-31" }
+      side: { description: "east, west or both", required: true, default: "both" }
+      span_days: { description: "Days per job", required: true, default: "4" }
+      parallel: { description: "Jobs at once", required: true, default: "16" }
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env: { FROM: "${{ inputs.from }}", TO: "${{ inputs.to }}", SIDE: "${{ inputs.side }}", SPAN: "${{ inputs.span_days }}" }
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import datetime as dt, json, os
+          d0, d1 = dt.date.fromisoformat(os.environ["FROM"]), dt.date.fromisoformat(os.environ["TO"])
+          span, sides = int(os.environ["SPAN"]), (["east", "west"] if os.environ["SIDE"] == "both" else [os.environ["SIDE"]])
+          inc, d = [], d0
+          while d <= d1:
+              e = min(d1, d + dt.timedelta(days=span - 1))
+              for s in sides: inc.append({"side": s, "from": str(d), "to": str(e)})
+              d = e + dt.timedelta(days=1)
+          print("matrix=" + json.dumps({"include": inc}))
+          EOF
+
+  crunch:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ matrix.side }} ${{ matrix.from }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q numpy h5py brotli
+      - run: python crunch.py --side ${{ matrix.side }} --from ${{ matrix.from }} --to ${{ matrix.to }} --out out --jobs 24
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glm-${{ matrix.side }}-${{ matrix.from }}
+          path: out
+          retention-days: 7
+
+  summary:
+    needs: crunch
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all, pattern: "glm-*", merge-multiple: true }
+      - run: |
+          python3 - <<'EOF'
+          import glob, json, os
+          rows = [json.load(open(p)) for p in sorted(glob.glob("all/*/*.json"))]
+          json.dump(rows, open("stats.json", "w"))
+          out = ["| day | side | files | failed | MB read | flashes | file MB | dens KB | seconds |", "|---|---|---|---|---|---|---|---|---|"]
+          for r in rows:
+              out.append(f"| {r['day']} | {r['side']} | {r['files']} | {r['failed']} | {r['read_mb']} | {r['flashes']:,} | {r['file_bytes']/1e6:.2f} | {r['dens_bytes']/1e3:.0f} | {r['seconds']} |")
+          tot = lambda k: sum(r[k] for r in rows)
+          out.append(f"\n**{len(rows)} satellite-days, {tot('flashes'):,} flashes, {tot('read_mb')/1e3:.1f} GB read, {tot('file_bytes')/1e6:.1f} MB written**")
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(out) + "\n")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with: { name: stats, path: stats.json, retention-days: 30 }
