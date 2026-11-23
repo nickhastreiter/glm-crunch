@@ -1,77 +1,135 @@
 name: Crunch
-# Run by hand: pack GLM flashes for a date range, split into jobs of span_days days per satellite side.
+# Packs GLM flashes for a date range into day files and uploads them to R2 (v1/<side>/<year>/<day>.glmd|.dens|.json).
+# Nightly: one year per night, 2018 on the first night (FIRST_NIGHT) through 2026 on the ninth, then nothing.
+# By hand: any date range. Days already in R2 are skipped, so a rerun only fills gaps.
 on:
+  schedule:
+    - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
       from: { description: "First UTC day (YYYY-MM-DD)", required: true, default: "2020-07-01" }
       to: { description: "Last UTC day", required: true, default: "2020-07-31" }
       side: { description: "east, west or both", required: true, default: "both" }
       span_days: { description: "Days per job", required: true, default: "4" }
-      parallel: { description: "Jobs at once", required: true, default: "16" }
+      parallel: { description: "Jobs at once", required: true, default: "8" }
 
 permissions:
   contents: read
+
+env:
+  FIRST_NIGHT: "2026-11-24"
+  BUCKET: glm-archive
 
 jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.m.outputs.matrix }}
+      any: ${{ steps.m.outputs.any }}
+      parallel: ${{ steps.m.outputs.parallel }}
     steps:
       - id: m
-        env: { FROM: "${{ inputs.from }}", TO: "${{ inputs.to }}", SIDE: "${{ inputs.side }}", SPAN: "${{ inputs.span_days }}" }
+        env:
+          FROM: "${{ inputs.from }}"
+          TO: "${{ inputs.to }}"
+          SIDE: "${{ inputs.side || 'both' }}"
+          SPAN: "${{ inputs.span_days || '4' }}"
+          PAR: "${{ inputs.parallel || '8' }}"
+          EVENT: "${{ github.event_name }}"
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import datetime as dt, json, os
-          d0, d1 = dt.date.fromisoformat(os.environ["FROM"]), dt.date.fromisoformat(os.environ["TO"])
-          span, sides = int(os.environ["SPAN"]), (["east", "west"] if os.environ["SIDE"] == "both" else [os.environ["SIDE"]])
+          today = dt.datetime.now(dt.timezone.utc).date()
+          if os.environ["EVENT"] == "schedule":
+              k = (today - dt.date.fromisoformat(os.environ["FIRST_NIGHT"])).days
+              year = 2018 + k
+              if k < 0 or year > 2026:
+                  print("any=false"); print("matrix={\"include\":[]}"); print("parallel=1"); raise SystemExit
+              d0 = max(dt.date(year, 1, 1), dt.date(2018, 2, 13))
+              d1 = min(dt.date(year, 12, 31), today - dt.timedelta(days=2))
+          else:
+              d0, d1 = dt.date.fromisoformat(os.environ["FROM"]), dt.date.fromisoformat(os.environ["TO"])
+          span = int(os.environ["SPAN"])
+          sides = ["east", "west"] if os.environ["SIDE"] == "both" else [os.environ["SIDE"]]
           inc, d = [], d0
           while d <= d1:
               e = min(d1, d + dt.timedelta(days=span - 1))
-              for s in sides: inc.append({"side": s, "from": str(d), "to": str(e)})
+              for s in sides:
+                  if s == "west" and e < dt.date(2019, 2, 1): continue  # no GOES-West GLM before Feb 2019
+                  inc.append({"side": s, "from": str(d), "to": str(e)})
               d = e + dt.timedelta(days=1)
+          print("any=" + ("true" if inc else "false"))
           print("matrix=" + json.dumps({"include": inc}))
+          print("parallel=" + os.environ["PAR"])
           EOF
 
   crunch:
     needs: plan
+    if: needs.plan.outputs.any == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.parallel) }}
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: ${{ matrix.side }} ${{ matrix.from }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: pip install -q numpy h5py brotli
-      - run: python crunch.py --side ${{ matrix.side }} --from ${{ matrix.from }} --to ${{ matrix.to }} --out out --jobs 24
+      - name: Days already in R2
+        run: |
+          for y in $(seq ${MATRIX_FROM:0:4} ${MATRIX_TO:0:4}); do
+            aws s3 ls "s3://$BUCKET/v1/${{ matrix.side }}/$y/" --endpoint-url "$R2" | awk '{print $4}' | grep '\.json$' | sed 's/\.json$//' || true
+          done > have.txt
+          wc -l < have.txt
+        env: { MATRIX_FROM: "${{ matrix.from }}", MATRIX_TO: "${{ matrix.to }}" }
+      - run: python crunch.py --side ${{ matrix.side }} --from ${{ matrix.from }} --to ${{ matrix.to }} --out out --jobs 24 --skip have.txt
+      - name: Upload to R2
+        run: |
+          [ -d out/${{ matrix.side }} ] || exit 0
+          for f in out/${{ matrix.side }}/*; do
+            b=$(basename "$f"); y=${b:0:4}
+            case "$b" in *.json) continue;; esac
+            aws s3 cp "$f" "s3://$BUCKET/v1/${{ matrix.side }}/$y/$b" --endpoint-url "$R2" --only-show-errors
+          done
+          # the .json goes last: its presence means the day is complete
+          for f in out/${{ matrix.side }}/*.json; do
+            b=$(basename "$f"); y=${b:0:4}
+            aws s3 cp "$f" "s3://$BUCKET/v1/${{ matrix.side }}/$y/$b" --endpoint-url "$R2" --only-show-errors
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: glm-${{ matrix.side }}-${{ matrix.from }}
-          path: out
-          retention-days: 7
+          name: stats-${{ matrix.side }}-${{ matrix.from }}
+          path: out/*/*.json
+          retention-days: 30
+          if-no-files-found: ignore
 
   summary:
     needs: crunch
-    if: always()
+    if: always() && needs.crunch.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: all, pattern: "glm-*", merge-multiple: true }
+        with: { path: all, pattern: "stats-*", merge-multiple: true }
       - run: |
           python3 - <<'EOF'
           import glob, json, os
-          rows = [json.load(open(p)) for p in sorted(glob.glob("all/*/*.json"))]
+          rows = [json.load(open(p)) for p in sorted(glob.glob("all/**/*.json", recursive=True))]
           json.dump(rows, open("stats.json", "w"))
-          out = ["| day | side | files | failed | MB read | flashes | file MB | dens KB | seconds |", "|---|---|---|---|---|---|---|---|---|"]
+          out = ["| day | side | files | failed | GB read | flashes | file MB | seconds |", "|---|---|---|---|---|---|---|---|"]
           for r in rows:
-              out.append(f"| {r['day']} | {r['side']} | {r['files']} | {r['failed']} | {r['read_mb']} | {r['flashes']:,} | {r['file_bytes']/1e6:.2f} | {r['dens_bytes']/1e3:.0f} | {r['seconds']} |")
+              out.append(f"| {r['day']} | {r['side']} | {r['files']} | {r['failed']} | {r['read_mb']/1e3:.2f} | {r['flashes']:,} | {r['file_bytes']/1e6:.2f} | {r['seconds']} |")
           tot = lambda k: sum(r[k] for r in rows)
-          out.append(f"\n**{len(rows)} satellite-days, {tot('flashes'):,} flashes, {tot('read_mb')/1e3:.1f} GB read, {tot('file_bytes')/1e6:.1f} MB written**")
+          if rows:
+              out.insert(0, f"**{len(rows)} satellite-days, {tot('flashes'):,} flashes, {tot('read_mb')/1e3:.1f} GB read, {tot('file_bytes')/1e6:.1f} MB written, {tot('failed')} files failed**\n")
           open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(out) + "\n")
           EOF
       - uses: actions/upload-artifact@v4
-        with: { name: stats, path: stats.json, retention-days: 30 }
+        with: { name: stats, path: stats.json, retention-days: 90 }

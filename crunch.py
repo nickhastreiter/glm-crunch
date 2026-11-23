@@ -167,6 +167,9 @@ def do_day(day, side, out, jobs):
             k = (tt >= 0) & (tt < 86400)
             L.append(la[k]); O.append(lo[k]); T.append(tt[k]); A.append(ar[k])
     os.rmdir(tmp)
+    if bad > len(keys) * 0.02:
+        log(f"{day} {side}: {bad} of {len(keys)} files failed to download; not written (a rerun fills it)")
+        return None
     cat = lambda xs: np.concatenate(xs) if xs else np.zeros(0)
     lat, lon, t, area = cat(L), cat(O), cat(T), cat(A)
     data, counts, raw_bytes = pack_day(day, lat, lon, t, area)
@@ -197,10 +200,14 @@ def main():
     ap.add_argument("--to", required=True)
     ap.add_argument("--out", default="out")
     ap.add_argument("--jobs", type=int, default=24)
+    ap.add_argument("--skip", help="file of YYYY-MM-DD days already done")
     a = ap.parse_args()
+    have = set(open(a.skip).read().split()) if a.skip and os.path.exists(a.skip) else set()
     d0, d1 = dt.date.fromisoformat(a.frm), dt.date.fromisoformat(a.to)
     for i in range((d1 - d0).days + 1):
-        do_day(d0 + dt.timedelta(days=i), a.side, a.out, a.jobs)
+        day = d0 + dt.timedelta(days=i)
+        if str(day) in have: log(f"{day} {a.side}: already done"); continue
+        do_day(day, a.side, a.out, a.jobs)
 
 
 if __name__ == "__main__":
