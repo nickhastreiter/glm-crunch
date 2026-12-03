@@ -2,8 +2,9 @@
 
 Source: NOAA GOES-R GLM Level 2 LCFA (Lightning Cluster-Filter Algorithm), the 20-second netCDF files on the NOAA Open
 Data Dissemination buckets on AWS (noaa-goes16/17/18/19, public). East: GOES-16 until 2025-04-06, GOES-19 from
-2025-04-07. West: GOES-17 until 2023-01-03, GOES-18 after. East keeps flashes at or east of 106 W, West keeps those
-west of it. Flashes with flash_quality_flag != 0 are dropped.
+2025-04-07. West: GOES-17 until 2023-01-03, GOES-18 after; before 2019-02-07, GOES-East's slanted view of the West
+(GOES-17 was in post-launch tests at 89.5 W until late 2018, then drifting; operational at 137.2 W from 2019-02-12).
+East keeps flashes at or east of 106 W, West keeps those west of it. Flashes with flash_quality_flag != 0 are dropped.
 
 Day file (little-endian), <out>/<side>/YYYY-MM-DD.glmd:
   b"GLMD", u8 version (1), 3 pad bytes, 10-byte ASCII date, u32 total flashes,
@@ -28,6 +29,7 @@ UA = "glm-crunch/0.1 (+https://github.com/nickhastreiter/glm-crunch)"
 BOX = (17.0, 56.0, -132.0, -58.0)  # s, n, w, e: the lower 48, the Gulf, the near Atlantic and Pacific, border strips
 SPLIT = -106.0
 G19_FROM, G18_FROM = dt.date(2025, 4, 7), dt.date(2023, 1, 4)
+WEST_FROM = dt.date(2019, 2, 7)  # the first GOES-17 day kept; the West reads GOES-East before it
 KEY_RE = re.compile(r"<Key>([^<]+)</Key>")
 NEXT_RE = re.compile(r"<NextContinuationToken>([^<]+)</NextContinuationToken>")
 START_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})(\d)")
@@ -51,6 +53,7 @@ def curl(url, out=None, tries=7):
 
 
 def buckets(side, day):
+    if side == "west" and day < WEST_FROM: side = "east"
     if side == "west": return ("noaa-goes18", "noaa-goes17") if day >= G18_FROM else ("noaa-goes17", "noaa-goes18")
     return ("noaa-goes19", "noaa-goes16") if day >= G19_FROM else ("noaa-goes16", "noaa-goes19")
 

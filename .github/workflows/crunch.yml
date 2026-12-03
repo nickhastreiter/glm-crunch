@@ -55,7 +55,6 @@ jobs:
           while d <= d1:
               e = min(d1, d + dt.timedelta(days=span - 1))
               for s in sides:
-                  if s == "west" and e < dt.date(2019, 2, 1): continue  # no GOES-West GLM before Feb 2019
                   inc.append({"side": s, "from": str(d), "to": str(e)})
               d = e + dt.timedelta(days=1)
           print("any=" + ("true" if inc else "false"))
