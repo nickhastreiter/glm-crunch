@@ -45,6 +45,7 @@ D_S, D_W, D_RES, D_ROWS, D_COLS = 17.0, -132.0, 0.05, 780, 1480
 P1, P2, P0, L0 = 29.5, 45.5, 23.0, -96.0
 VIEW = (22.0, 51.0, -127.0, -64.0)  # the painted image covers this lat/lon box's projected extent
 IMG_W = 2400
+VMIN, ALPHA_GAMMA = 1.0, 0.8  # D starts at 1 flash a sq km a year (about the 30th percentile of cells)
 
 
 def log(*a): print(*a, file=sys.stderr, flush=True)
@@ -309,7 +310,7 @@ def cmd_paint(a):
     dens = {y: grids[y] / area[:, None] / span[y] for y in years}
     dens["all"] = tot / area[:, None] / sum(span.values())
     land = dens["all"][dens["all"] > 0]
-    vmin, vmax = 0.05, float(np.percentile(land, 99.9))
+    vmin, vmax = VMIN, float(np.percentile(land, 99.9))
     x0, x1, y0, y1 = extent()
     H = int(round(IMG_W * (y1 - y0) / (x1 - x0)))
     px = x0 + (np.arange(IMG_W) + 0.5) / IMG_W * (x1 - x0)
@@ -325,7 +326,7 @@ def cmd_paint(a):
         f = np.clip((np.log10(np.maximum(v, 1e-9)) - math.log10(vmin)) / (math.log10(vmax) - math.log10(vmin)), 0, 1)
         f = np.where(v > 0, f, 0)
         rgb = ramp(f)
-        alpha = np.where(v > 0, np.clip(0.25 + 0.75 * f ** 0.7, 0, 1), 0) * (v >= vmin * 0.5)
+        alpha = np.where(v >= vmin, np.clip(f, 0, 1) ** ALPHA_GAMMA, 0)
         img = np.dstack([rgb, alpha[..., None] * 255]).astype(np.uint8)
         p = os.path.join(out, f"{key}.png")
         Image.fromarray(img, "RGBA").save(p, optimize=True)

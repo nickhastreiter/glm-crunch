@@ -5,7 +5,7 @@ name: Looks
 on:
   workflow_dispatch:
     inputs:
-      years: { description: "Years to build (space separated)", required: true, default: "2018 2019 2020 2021 2022 2023 2024 2025 2026" }
+      years: { description: "Years to build (space separated; \"none\" repaints D only)", required: true, default: "2018 2019 2020 2021 2022 2023 2024 2025 2026" }
 
 permissions:
   contents: read
@@ -21,10 +21,11 @@ jobs:
     steps:
       - id: m
         env: { YEARS: "${{ inputs.years }}" }
-        run: python3 -c "import json,os; print('years=' + json.dumps([int(y) for y in os.environ['YEARS'].split()]))" >> "$GITHUB_OUTPUT"
+        run: python3 -c "import json,os; print('years=' + json.dumps([int(y) for y in os.environ['YEARS'].split() if y.isdigit()]))" >> "$GITHUB_OUTPUT"
 
   year:
     needs: plan
+    if: needs.plan.outputs.years != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -69,7 +70,7 @@ jobs:
 
   paint:
     needs: year
-    if: always() && needs.year.result != 'skipped'
+    if: always() && needs.plan.result == 'success' && needs.year.result != 'failure' && needs.year.result != 'cancelled'
     runs-on: ubuntu-latest
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -87,6 +88,7 @@ jobs:
           aws s3 sync s3://$BUCKET/looks/v1/d/ grids/ --endpoint-url "$R2" --only-show-errors --exclude '*' --include '[0-9]*.grid.gz'
           aws s3 sync s3://$BUCKET/looks/v1/stats/ stats/ --endpoint-url "$R2" --only-show-errors
       - uses: actions/download-artifact@v4
+        if: needs.year.result == 'success'
         with: { path: new, pattern: "year-*", merge-multiple: true }
       - name: Paint
         run: |
