@@ -1,0 +1,126 @@
+name: Looks
+# Builds the replay look files from the day files already in R2 (not from NOAA): A's month packs (looks/v1/a/),
+# C's place tiles (looks/v1/c/), D's long-exposure grids and images (looks/v1/d/). Format at the top of looks.py.
+# By hand only. Rebuilding a year overwrites its files; rerun D's paint after any year changes (it runs every time).
+on:
+  workflow_dispatch:
+    inputs:
+      years: { description: "Years to build (space separated)", required: true, default: "2018 2019 2020 2021 2022 2023 2024 2025 2026" }
+
+permissions:
+  contents: read
+
+env:
+  BUCKET: glm-archive
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      years: ${{ steps.m.outputs.years }}
+    steps:
+      - id: m
+        env: { YEARS: "${{ inputs.years }}" }
+        run: python3 -c "import json,os; print('years=' + json.dumps([int(y) for y in os.environ['YEARS'].split()]))" >> "$GITHUB_OUTPUT"
+
+  year:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        year: ${{ fromJSON(needs.plan.outputs.years) }}
+    name: year ${{ matrix.year }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      Y: ${{ matrix.year }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q numpy
+      - name: Day files from R2
+        run: |
+          for s in east west; do
+            aws s3 sync "s3://$BUCKET/v1/$s/$Y/" "r2/v1/$s/$Y/" --endpoint-url "$R2" --only-show-errors
+          done
+          du -sh r2; find r2 -name '*.json' | wc -l
+      - run: python looks.py year --in r2 --year $Y --out out
+      - name: Upload A and C to R2
+        run: |
+          aws s3 cp out/looks/v1/a/ "s3://$BUCKET/looks/v1/a/" --recursive --endpoint-url "$R2" --only-show-errors
+          aws s3 cp "out/looks/v1/c/$Y/" "s3://$BUCKET/looks/v1/c/$Y/" --recursive --endpoint-url "$R2" --only-show-errors \
+            --exclude index.json
+          # the index goes last: its presence means the year's tiles are all there
+          aws s3 cp "out/looks/v1/c/$Y/index.json" "s3://$BUCKET/looks/v1/c/$Y/index.json" --endpoint-url "$R2" --only-show-errors
+          du -sh out/looks/v1/a out/looks/v1/c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: year-${{ matrix.year }}
+          path: |
+            out/looks/v1/d/*.grid.gz
+            out/stats/*.json
+          retention-days: 30
+
+  paint:
+    needs: year
+    if: always() && needs.year.result != 'skipped'
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q numpy pillow
+      - name: Every year's grid (this run's, else the one in R2)
+        run: |
+          mkdir -p grids stats
+          aws s3 sync s3://$BUCKET/looks/v1/d/ grids/ --endpoint-url "$R2" --only-show-errors --exclude '*' --include '[0-9]*.grid.gz'
+          aws s3 sync s3://$BUCKET/looks/v1/stats/ stats/ --endpoint-url "$R2" --only-show-errors
+      - uses: actions/download-artifact@v4
+        with: { path: new, pattern: "year-*", merge-multiple: true }
+      - name: Paint
+        run: |
+          cp new/looks/v1/d/*.grid.gz grids/ 2>/dev/null || true
+          cp new/stats/*.json stats/ 2>/dev/null || true
+          y=$(ls grids | grep -o '^[0-9]\{4\}' | sort | tail -1)
+          last=$(aws s3 ls "s3://$BUCKET/v1/east/$y/" --endpoint-url "$R2" | awk '{print $4}' | grep '\.json$' | sort | tail -1)
+          python looks.py paint --grids grids --out out --last-day "${last%.json}" --stats stats
+          cp grids/*.grid.gz out/looks/v1/d/
+      - name: Upload D and the index to R2
+        run: |
+          aws s3 cp out/looks/v1/d/ s3://$BUCKET/looks/v1/d/ --recursive --endpoint-url "$R2" --only-show-errors
+          aws s3 cp stats/ s3://$BUCKET/looks/v1/stats/ --recursive --endpoint-url "$R2" --only-show-errors
+          aws s3 cp out/looks/v1/index.json s3://$BUCKET/looks/v1/index.json --endpoint-url "$R2" --only-show-errors
+      - name: Summary
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          st = sorted((json.load(open(p)) for p in glob.glob("stats/*.json")), key=lambda s: s["year"])
+          m = json.load(open("out/looks/v1/d/meta.json"))
+          out = ["| year | flashes | days | A MB | max cell-day | clamped | C tiles | C MB | D flashes | mismatch days |", "|---|---|---|---|---|---|---|---|---|---|"]
+          for s in st:
+              out.append(f"| {s['year']} | {s['flashes']:,} | {s['days_with_data']} | {s['a_bytes']/1e6:.1f} | {s['a_max_cell']:,} | {s['a_clamped']} | {s['c_tiles']} | {s['c_bytes']/1e6:.1f} | {s['d_flashes']:,} | {s['mismatch_n']} |")
+          out.insert(0, f"**{sum(s['flashes'] for s in st):,} flashes; A {sum(s['a_bytes'] for s in st)/1e6:.0f} MB, C {sum(s['c_bytes'] for s in st)/1e9:.2f} GB, D images {sum(m['png_bytes'].values())/1e6:.1f} MB; D scale {m['scale']['min']}-{m['scale']['max']} {m['scale']['unit']}**\n")
+          seam = json.load(open("out/seam.json"))
+          out.append("\n106 W seam, all years, flashes per 0.05-degree column over 25-49 N:\n\n" + " ".join(f"{k}: {v:,}" for k, v in seam.items()))
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(out) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: looks-d
+          path: |
+            out/preview/
+            out/seam.json
+            out/looks/v1/d/meta.json
+            out/looks/v1/index.json
+          retention-days: 90

@@ -14,3 +14,9 @@ python crunch.py --side east --from 2020-07-01 --to 2020-07-01 --out out
 Or run the **Crunch** workflow by hand with a date range.
 
 GLM data: NOAA, public domain. Code: MIT.
+
+## Look files
+
+`looks.py` builds smaller files for replays from the day files (monthly density packs, flashes by 0.25-degree place
+block per year, long-exposure grids and images). Formats are at the top of `looks.py`. Run the **Looks** workflow by
+hand after the day files are in place.
