@@ -15,7 +15,8 @@ Day file (little-endian), <out>/<side>/YYYY-MM-DD.glmd:
     u8 area bucket (round(2 * log2(flash area km2)), clamped 0..255).
 A browser reads one hour with an HTTP range request and DecompressionStream('gzip').
 
-Also per day: <out>/<side>/YYYY-MM-DD.json with counts, sizes (raw, gzip blocks, brotli of the raw day) and timing,
+Also per day: <out>/<side>/YYYY-MM-DD.json with counts, sizes (raw, gzip blocks, brotli of the raw day), timing and
+files_hour (NOAA files listed per UTC hour: 0 = no data that hour, never zero lightning; from Dec 2026, LA7),
 and <out>/<side>/YYYY-MM-DD.dens (gzip of u32 cell, u32 count pairs; cell = (round(lat*10)+900)*4000+round(lon*10)+1800).
 
 Usage: python crunch.py --side east --from 2020-07-01 --to 2020-07-07 --out out [--jobs 24]
@@ -143,6 +144,8 @@ def do_day(day, side, out, jobs):
     if not keys:
         log(f"{day} {side}: no files"); return None
     t0 = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc)
+    files_hour = [0] * 24
+    for k in keys: files_hour[int(k.split("/")[3])] += 1  # GLM-L2-LCFA/YYYY/DDD/HH/name.nc
     tmp = tempfile.mkdtemp(prefix="glm")
 
     def one(key):
@@ -189,7 +192,7 @@ def do_day(day, side, out, jobs):
     st = {"day": str(day), "side": side, "bucket": bucket, "files": len(keys), "failed": bad, "unreadable": empty,
           "read_mb": round(nbytes / 1e6, 1), "flashes": int(len(t)), "per_hour": counts, "raw_bytes": raw_bytes,
           "file_bytes": len(data), "brotli_bytes_approx": br, "dens_bytes": len(dens), "dens_cells": cells,
-          "seconds": round(time.time() - t_start, 1)}
+          "files_hour": files_hour, "seconds": round(time.time() - t_start, 1)}
     with open(os.path.join(d, f"{day}.json"), "w") as fh: json.dump(st, fh)
     log(f"{day} {side}: {bucket} {len(keys)} files ({bad} failed), {st['read_mb']} MB read, {len(t):,} flashes, "
         f"{len(data)/1e6:.2f} MB file, {st['seconds']} s")

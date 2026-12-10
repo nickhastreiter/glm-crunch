@@ -1,10 +1,8 @@
 name: Crunch
 # Packs GLM flashes for a date range into day files and uploads them to R2 (v1/<side>/<year>/<day>.glmd|.dens|.json).
-# Nightly: one year per night, 2018 on the first night (FIRST_NIGHT) through 2026 on the ninth, then nothing.
-# By hand: any date range. Days already in R2 are skipped, so a rerun only fills gaps.
+# By hand: any date range. Days already in R2 are skipped, so a rerun only fills gaps. (The one-year-a-night backfill
+# ran Nov 24 to Dec 2, 2026; new days now come from "Daily".)
 on:
-  schedule:
-    - cron: "0 5 * * *"
   workflow_dispatch:
     inputs:
       from: { description: "First UTC day (YYYY-MM-DD)", required: true, default: "2020-07-01" }
@@ -17,7 +15,6 @@ permissions:
   contents: read
 
 env:
-  FIRST_NIGHT: "2026-11-24"
   BUCKET: glm-archive
 
 jobs:
@@ -40,15 +37,7 @@ jobs:
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import datetime as dt, json, os
           today = dt.datetime.now(dt.timezone.utc).date()
-          if os.environ["EVENT"] == "schedule":
-              k = (today - dt.date.fromisoformat(os.environ["FIRST_NIGHT"])).days
-              year = 2018 + k
-              if k < 0 or year > 2026:
-                  print("any=false"); print("matrix={\"include\":[]}"); print("parallel=1"); raise SystemExit
-              d0 = max(dt.date(year, 1, 1), dt.date(2018, 2, 13))
-              d1 = min(dt.date(year, 12, 31), today - dt.timedelta(days=2))
-          else:
-              d0, d1 = dt.date.fromisoformat(os.environ["FROM"]), dt.date.fromisoformat(os.environ["TO"])
+          d0, d1 = dt.date.fromisoformat(os.environ["FROM"]), dt.date.fromisoformat(os.environ["TO"])
           span = int(os.environ["SPAN"])
           sides = ["east", "west"] if os.environ["SIDE"] == "both" else [os.environ["SIDE"]]
           inc, d = [], d0
