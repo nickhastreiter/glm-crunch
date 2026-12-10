@@ -1,0 +1,170 @@
+name: Daily
+# LA7 (nationalstorms docs/plan-lightning-all-years.md): every night, yesterday's day files for both sides, plus any day
+# of the last BACK days that isn't in R2 yet, and the day before yesterday again when one of its hours had under 150
+# NOAA files (late files get a second chance). Then the look files of every year a day was written in: A's month packs
+# for the months written, C's place tiles of the year, D's year grid and the year's stats, and looks/v1/index.json, so
+# the all-years player on /lightning/ reaches yesterday. D's images are repainted only by "Looks" (yearly upkeep).
+# Reads NOAA for 1-2 days (~3-6 GB) and this year's day files from R2. Safe to rerun; a hand run can look further back.
+on:
+  schedule:
+    - cron: "20 3 * * *"
+  workflow_dispatch:
+    inputs:
+      back: { description: "Days back to fill when missing from R2", required: true, default: "21" }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+env:
+  BUCKET: glm-archive
+  AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  AWS_DEFAULT_REGION: auto
+  R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+
+jobs:
+  crunch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [east, west]
+    name: crunch ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q numpy h5py brotli
+      - name: Days to write
+        id: days
+        env: { SIDE: "${{ matrix.side }}", BACK: "${{ inputs.back || '21' }}" }
+        run: |
+          python3 - <<'EOF'
+          import datetime as dt, json, os, subprocess
+          side, back = os.environ["SIDE"], int(os.environ["BACK"])
+          today = dt.datetime.now(dt.timezone.utc).date()
+          d1 = today - dt.timedelta(days=1)
+          d0 = max(dt.date(2018, 2, 13), today - dt.timedelta(days=back))
+          s3 = lambda *a: subprocess.run(["aws", "s3", *a, "--endpoint-url", os.environ["R2"]], capture_output=True, text=True).stdout
+          have = set()
+          for y in range(d0.year, d1.year + 1):
+              have |= {l.split()[-1][:-5] for l in s3("ls", f"s3://{os.environ['BUCKET']}/v1/{side}/{y}/").splitlines() if l.endswith(".json")}
+          # the day before yesterday again if an hour had under 150 files (or it predates files_hour)
+          d2 = str(today - dt.timedelta(days=2))
+          if d2 in have:
+              st = json.loads(s3("cp", f"s3://{os.environ['BUCKET']}/v1/{side}/{d2[:4]}/{d2}.json", "-") or "{}")
+              fh = st.get("files_hour")
+              if not fh or min(fh) < 150:
+                  have.discard(d2); print(f"{d2}: again (files per hour {fh})")
+          open("have.txt", "w").write("\n".join(sorted(have)) + "\n")
+          todo = [str(d0 + dt.timedelta(days=i)) for i in range((d1 - d0).days + 1) if str(d0 + dt.timedelta(days=i)) not in have]
+          print(f"{side}: {len(todo)} days to write: {' '.join(todo)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"from={d0}\nto={d1}\nany={'true' if todo else 'false'}\n")
+          EOF
+      - name: Crunch
+        if: steps.days.outputs.any == 'true'
+        run: python crunch.py --side ${{ matrix.side }} --from ${{ steps.days.outputs.from }} --to ${{ steps.days.outputs.to }} --out out --jobs 24 --skip have.txt
+      - name: Upload to R2
+        if: steps.days.outputs.any == 'true'
+        run: |
+          [ -d out/${{ matrix.side }} ] || exit 0
+          for f in out/${{ matrix.side }}/*; do
+            b=$(basename "$f"); y=${b:0:4}
+            case "$b" in *.json) continue;; esac
+            aws s3 cp "$f" "s3://$BUCKET/v1/${{ matrix.side }}/$y/$b" --endpoint-url "$R2" --only-show-errors
+          done
+          # the .json goes last: its presence means the day is complete
+          for f in out/${{ matrix.side }}/*.json; do
+            b=$(basename "$f"); y=${b:0:4}
+            aws s3 cp "$f" "s3://$BUCKET/v1/${{ matrix.side }}/$y/$b" --endpoint-url "$R2" --only-show-errors
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stats-${{ matrix.side }}
+          path: out/*/*.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  looks:
+    needs: crunch
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q numpy
+      - uses: actions/download-artifact@v4
+        with: { path: written, pattern: "stats-*", merge-multiple: true }
+      - name: Years and months written
+        id: w
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os
+          days = sorted({json.load(open(p))["day"] for p in glob.glob("written/**/*.json", recursive=True)})
+          months = sorted({d[:7] for d in days})
+          years = sorted({d[:4] for d in days})
+          print("written:", " ".join(days) or "nothing")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"years={' '.join(years)}\nmonths={' '.join(months)}\n")
+          EOF
+      - name: A, C and D's grid for each year written
+        if: steps.w.outputs.years != ''
+        env: { YEARS: "${{ steps.w.outputs.years }}", MONTHS: "${{ steps.w.outputs.months }}" }
+        run: |
+          set -e
+          for Y in $YEARS; do
+            for s in east west; do
+              aws s3 sync "s3://$BUCKET/v1/$s/$Y/" "r2/v1/$s/$Y/" --endpoint-url "$R2" --only-show-errors --exclude '*.dens' --include '*.dens'
+            done
+            python looks.py year --in r2 --year $Y --out out
+            for M in $MONTHS; do
+              [ "${M:0:4}" = "$Y" ] && aws s3 cp "out/looks/v1/a/$M.bin" "s3://$BUCKET/looks/v1/a/$M.bin" --endpoint-url "$R2" --only-show-errors
+            done
+            aws s3 cp "out/looks/v1/c/$Y/" "s3://$BUCKET/looks/v1/c/$Y/" --recursive --endpoint-url "$R2" --only-show-errors --exclude index.json
+            aws s3 cp "out/looks/v1/c/$Y/index.json" "s3://$BUCKET/looks/v1/c/$Y/index.json" --endpoint-url "$R2" --only-show-errors
+            aws s3 cp "out/looks/v1/d/$Y.grid.gz" "s3://$BUCKET/looks/v1/d/$Y.grid.gz" --endpoint-url "$R2" --only-show-errors
+            aws s3 cp "out/stats/$Y.json" "s3://$BUCKET/looks/v1/stats/$Y.json" --endpoint-url "$R2" --only-show-errors
+            rm -rf r2 out/looks/v1/c
+          done
+      - name: The looks index
+        if: steps.w.outputs.years != ''
+        run: |
+          mkdir -p stats
+          aws s3 sync "s3://$BUCKET/looks/v1/stats/" stats/ --endpoint-url "$R2" --only-show-errors
+          # the last day both sides hold
+          last=""
+          for s in east west; do
+            y=$(date -u +%Y)
+            d=$( (aws s3 ls "s3://$BUCKET/v1/$s/$y/" --endpoint-url "$R2"; aws s3 ls "s3://$BUCKET/v1/$s/$((y-1))/" --endpoint-url "$R2") \
+              | awk '{print $4}' | grep '\.json$' | sort | tail -1)
+            d=${d%.json}; [ -n "$d" ] || continue
+            if [ -z "$last" ] || [ "$d" \< "$last" ]; then last=$d; fi
+          done
+          python looks.py index --stats stats --last-day "$last" --out out
+          aws s3 cp out/looks/v1/index.json "s3://$BUCKET/looks/v1/index.json" --endpoint-url "$R2" --only-show-errors
+          echo "last day $last" >> "$GITHUB_STEP_SUMMARY"
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, json, os
+          rows = sorted((json.load(open(p)) for p in glob.glob("written/**/*.json", recursive=True)), key=lambda r: (r["day"], r["side"]))
+          out = ["| day | side | bucket | files | failed | hours under 150 files | flashes | seconds |", "|---|---|---|---|---|---|---|---|"]
+          for r in rows:
+              fh = r.get("files_hour") or []
+              low = ", ".join(f"{h:02d} ({n})" for h, n in enumerate(fh) if n < 150) or "none"
+              out.append(f"| {r['day']} | {r['side']} | {r['bucket']} | {r['files']} | {r['failed']} | {low} | {r['flashes']:,} | {r['seconds']} |")
+          for p in sorted(glob.glob("out/stats/*.json")):
+              s = json.load(open(p))
+              out.append(f"\n**{s['year']}**: {s['flashes']:,} flashes, {s['days_with_data']} days, mismatch days {s['mismatch_n']}, clamped {s['a_clamped']}")
+          if not rows: out = ["Nothing new to write."]
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(out) + "\n")
+          EOF

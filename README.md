@@ -20,3 +20,9 @@ GLM data: NOAA, public domain. Code: MIT.
 `looks.py` builds smaller files for replays from the day files (monthly density packs, flashes by 0.25-degree place
 block per year, long-exposure grids and images). Formats are at the top of `looks.py`. Run the **Looks** workflow by
 hand after the day files are in place.
+
+## Daily
+
+The **Daily** workflow runs every night: it writes yesterday's day files for both satellites (and any recent day
+missing from R2), then rebuilds that year's look files (A's month packs for the months written, C's place tiles, D's
+year grid) and `looks/v1/index.json`. D's images are repainted only by **Looks**.

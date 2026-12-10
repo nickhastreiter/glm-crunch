@@ -28,6 +28,7 @@ D. Long exposure, d/YYYY.grid.gz and d/all.grid.gz: flashes per 0.05-degree cell
 
 Usage: python looks.py year --in r2 --year 2020 --out out     (A and C for that year, D's year grid)
        python looks.py paint --grids out/looks/v1/d --out out   (D's images and all-years grid, after every year)
+       python looks.py index --stats stats --last-day 2026-12-09 --out out   (only looks/v1/index.json; the daily run)
 """
 import argparse, calendar, datetime as dt, gzip, json, math, os, struct, sys, time
 from collections import defaultdict
@@ -349,18 +350,24 @@ def cmd_paint(a):
             "png_bytes": sizes}
     json.dump(meta, open(os.path.join(out, "meta.json"), "w"), indent=1)
     json.dump(seam, open(os.path.join(a.out, "seam.json"), "w"), indent=1)
-    if a.stats:  # the index of every look file, for the page
-        st = [json.load(open(os.path.join(a.stats, f))) for f in sorted(os.listdir(a.stats)) if f.endswith(".json")]
-        idx = {"built": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "first_day": str(first),
-               "last_day": str(last), "flashes": sum(s["flashes"] for s in st),
-               "years": {str(s["year"]): {"flashes": s["flashes"], "days_with_data": s["days_with_data"],
-                                          "months": {m: v["flashes"] for m, v in s["months"].items()},
-                                          "tiles": s["c_tiles"], "a_bytes": s["a_bytes"], "c_bytes": s["c_bytes"]}
-                         for s in st},
-               "files": {"a": "a/YYYY-MM.bin", "c": "c/YYYY/<tile>.glmp, c/YYYY/index.json",
-                         "d": "d/YYYY.png, d/all.png, d/YYYY.grid.gz, d/all.grid.gz, d/meta.json"}}
-        json.dump(idx, open(os.path.join(a.out, "looks", "v1", "index.json"), "w"), separators=(",", ":"))
+    if a.stats: write_index(a.stats, first, last, a.out)
     log(json.dumps({k: meta[k] for k in ("scale", "all", "png_bytes")}))
+
+
+def write_index(stats_dir, first, last, out):
+    """looks/v1/index.json, the page's list of what the look files hold, from every year run's stats/YYYY.json."""
+    st = [json.load(open(os.path.join(stats_dir, f))) for f in sorted(os.listdir(stats_dir)) if f.endswith(".json")]
+    idx = {"built": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "first_day": str(first),
+           "last_day": str(last), "flashes": sum(s["flashes"] for s in st),
+           "years": {str(s["year"]): {"flashes": s["flashes"], "days_with_data": s["days_with_data"],
+                                      "months": {m: v["flashes"] for m, v in s["months"].items()},
+                                      "tiles": s["c_tiles"], "a_bytes": s["a_bytes"], "c_bytes": s["c_bytes"]}
+                     for s in st},
+           "files": {"a": "a/YYYY-MM.bin", "c": "c/YYYY/<tile>.glmp, c/YYYY/index.json",
+                     "d": "d/YYYY.png, d/all.png, d/YYYY.grid.gz, d/all.grid.gz, d/meta.json"}}
+    os.makedirs(os.path.join(out, "looks", "v1"), exist_ok=True)
+    json.dump(idx, open(os.path.join(out, "looks", "v1", "index.json"), "w"), separators=(",", ":"))
+    log(f"index: {idx['flashes']:,} flashes to {last}")
 
 
 def main():
@@ -371,8 +378,12 @@ def main():
     p = sp.add_parser("paint"); p.add_argument("--grids", required=True); p.add_argument("--out", default="out")
     p.add_argument("--last-day", required=True, help="the last day in the archive (YYYY-MM-DD)")
     p.add_argument("--stats", help="folder of the year runs' stats/*.json, for looks/v1/index.json")
+    i = sp.add_parser("index", help="only looks/v1/index.json (the daily run; D's images stay as they are)")
+    i.add_argument("--stats", required=True); i.add_argument("--last-day", required=True); i.add_argument("--out", default="out")
     a = ap.parse_args()
-    cmd_year(a) if a.cmd == "year" else cmd_paint(a)
+    if a.cmd == "year": cmd_year(a)
+    elif a.cmd == "paint": cmd_paint(a)
+    else: write_index(a.stats, dt.date(2018, 2, 13), dt.date.fromisoformat(a.last_day), a.out)
 
 
 if __name__ == "__main__":
