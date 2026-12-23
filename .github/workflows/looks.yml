@@ -35,17 +35,18 @@ jobs:
         year: ${{ fromJSON(needs.plan.outputs.years) }}
     name: year ${{ matrix.year }}
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
-      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
       Y: ${{ matrix.year }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.12" }
-      - run: pip install -q numpy
+      - run: pip install -q numpy==2.5.5
       - name: Day files from R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           for s in east west; do
             aws s3 sync "s3://$BUCKET/v1/$s/$Y/" "r2/v1/$s/$Y/" --endpoint-url "$R2" --only-show-errors
@@ -53,6 +54,10 @@ jobs:
           du -sh r2; find r2 -name '*.json' | wc -l
       - run: python looks.py year --in r2 --year $Y --out out
       - name: Upload A and C to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           aws s3 cp out/looks/v1/a/ "s3://$BUCKET/looks/v1/a/" --recursive --endpoint-url "$R2" --only-show-errors
           aws s3 cp "out/looks/v1/c/$Y/" "s3://$BUCKET/looks/v1/c/$Y/" --recursive --endpoint-url "$R2" --only-show-errors \
@@ -60,7 +65,7 @@ jobs:
           # the index goes last: its presence means the year's tiles are all there
           aws s3 cp "out/looks/v1/c/$Y/index.json" "s3://$BUCKET/looks/v1/c/$Y/index.json" --endpoint-url "$R2" --only-show-errors
           du -sh out/looks/v1/a out/looks/v1/c
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: year-${{ matrix.year }}
           path: |
@@ -73,24 +78,29 @@ jobs:
     if: always() && needs.plan.result == 'success' && needs.year.result != 'failure' && needs.year.result != 'cancelled'
     runs-on: ubuntu-latest
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
-      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.12" }
-      - run: pip install -q numpy pillow
+      - run: pip install -q numpy==2.5.5 pillow==13.0.0
       - name: Every year's grid (this run's, else the one in R2)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           mkdir -p grids stats
           aws s3 sync s3://$BUCKET/looks/v1/d/ grids/ --endpoint-url "$R2" --only-show-errors --exclude '*' --include '[0-9]*.grid.gz'
           aws s3 sync s3://$BUCKET/looks/v1/stats/ stats/ --endpoint-url "$R2" --only-show-errors
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.year.result == 'success'
         with: { path: new, pattern: "year-*", merge-multiple: true }
       - name: Paint
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           cp new/looks/v1/d/*.grid.gz grids/ 2>/dev/null || true
           cp new/stats/*.json stats/ 2>/dev/null || true
@@ -99,6 +109,10 @@ jobs:
           python looks.py paint --grids grids --out out --last-day "${last%.json}" --stats stats
           cp grids/*.grid.gz out/looks/v1/d/
       - name: Upload D and the index to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           aws s3 cp out/looks/v1/d/ s3://$BUCKET/looks/v1/d/ --recursive --endpoint-url "$R2" --only-show-errors
           aws s3 cp stats/ s3://$BUCKET/looks/v1/stats/ --recursive --endpoint-url "$R2" --only-show-errors
@@ -117,7 +131,7 @@ jobs:
           out.append("\n106 W seam, all years, flashes per 0.05-degree column over 25-49 N:\n\n" + " ".join(f"{k}: {v:,}" for k, v in seam.items()))
           open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(out) + "\n")
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: looks-d
           path: |
