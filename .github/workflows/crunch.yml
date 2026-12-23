@@ -62,24 +62,30 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: ${{ matrix.side }} ${{ matrix.from }}
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
-      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: { python-version: "3.12" }
-      - run: pip install -q numpy h5py brotli
+      - run: pip install -q numpy==2.5.5 h5py==3.16.0 brotli==1.2.1
       - name: Days already in R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          MATRIX_FROM: "${{ matrix.from }}"
+          MATRIX_TO: "${{ matrix.to }}"
         run: |
           for y in $(seq ${MATRIX_FROM:0:4} ${MATRIX_TO:0:4}); do
             aws s3 ls "s3://$BUCKET/v1/${{ matrix.side }}/$y/" --endpoint-url "$R2" | awk '{print $4}' | grep '\.json$' | sed 's/\.json$//' || true
           done > have.txt
           wc -l < have.txt
-        env: { MATRIX_FROM: "${{ matrix.from }}", MATRIX_TO: "${{ matrix.to }}" }
       - run: python crunch.py --side ${{ matrix.side }} --from ${{ matrix.from }} --to ${{ matrix.to }} --out out --jobs 24 --skip have.txt
       - name: Upload to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           [ -d out/${{ matrix.side }} ] || exit 0
           for f in out/${{ matrix.side }}/*; do
@@ -92,7 +98,7 @@ jobs:
             b=$(basename "$f"); y=${b:0:4}
             aws s3 cp "$f" "s3://$BUCKET/v1/${{ matrix.side }}/$y/$b" --endpoint-url "$R2" --only-show-errors
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stats-${{ matrix.side }}-${{ matrix.from }}
           path: out/*/*.json
@@ -104,7 +110,7 @@ jobs:
     if: always() && needs.crunch.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { path: all, pattern: "stats-*", merge-multiple: true }
       - run: |
           python3 - <<'EOF'
@@ -119,5 +125,5 @@ jobs:
               out.insert(0, f"**{len(rows)} satellite-days, {tot('flashes'):,} flashes, {tot('read_mb')/1e3:.1f} GB read, {tot('file_bytes')/1e6:.1f} MB written, {tot('failed')} files failed**\n")
           open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(out) + "\n")
           EOF
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: stats, path: stats.json, retention-days: 90 }
